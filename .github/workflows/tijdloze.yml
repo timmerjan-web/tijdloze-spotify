@@ -2,8 +2,9 @@ name: Tijdloze Countdown -> Spotify
 
 on:
   schedule:
-    # Elke 10 minuten van 18 tot en met 31 december (tijden in UTC).
-    - cron: "*/10 * 18-31 12 *"
+    # Elke 10 minuten van 18 tot en met 31 december (tijden in UTC),
+    # op rustige minuten zodat GitHub de runs minder vaak uitstelt.
+    - cron: "3,13,23,33,43,53 * 18-31 12 *"
   workflow_dispatch:
     inputs:
       dry_run:
