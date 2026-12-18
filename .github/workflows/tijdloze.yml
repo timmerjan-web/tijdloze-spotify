@@ -1,0 +1,33 @@
+name: Tijdloze Countdown -> Spotify
+
+on:
+  schedule:
+    # Elke 10 minuten van 18 tot en met 31 december (tijden in UTC).
+    - cron: "*/10 * 18-31 12 *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Alleen tonen, niets wijzigen"
+        type: boolean
+        default: false
+
+concurrency:
+  group: tijdloze-spotify
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Playlist bijwerken
+        env:
+          SPOTIFY_CLIENT_ID: ${{ secrets.SPOTIFY_CLIENT_ID }}
+          SPOTIFY_CLIENT_SECRET: ${{ secrets.SPOTIFY_CLIENT_SECRET }}
+          SPOTIFY_REFRESH_TOKEN: ${{ secrets.SPOTIFY_REFRESH_TOKEN }}
+          DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}
+        run: python3 sync.py
