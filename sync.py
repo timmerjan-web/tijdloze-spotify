@@ -106,19 +106,37 @@ class Spotify:
             raise RuntimeError(f"Playlist lezen mislukt ({status}): {data}")
         return data
 
-    def add_tracks(self, uris):
+    def _post(self, chunk):
         # Spotify hernoemde /tracks naar /items; probeer eerst /items.
+        for sub in ("items", "tracks"):
+            status, data = self.call(
+                "POST", f"/playlists/{PLAYLIST_ID}/{sub}", data={"uris": chunk})
+            if status in (200, 201) or status not in (404, 405, 410):
+                return status, data
+        return status, data
+
+    def add_tracks(self, uris):
+        """Voegt toe in volgorde. Weigert Spotify een blok met 400 (bv. een
+        ongeldige id), dan gaat dat blok nummer per nummer en wordt alleen
+        het foute nummer overgeslagen. Geeft de lijst overgeslagen uris terug."""
+        skipped = []
         for i in range(0, len(uris), 100):
             chunk = uris[i:i + 100]
-            for sub in ("items", "tracks"):
-                status, data = self.call(
-                    "POST", f"/playlists/{PLAYLIST_ID}/{sub}", data={"uris": chunk})
-                if status in (200, 201):
-                    break
-                if status not in (404, 405, 410):
-                    raise RuntimeError(f"Toevoegen mislukt ({status}): {data}")
-            else:
+            status, data = self._post(chunk)
+            if status in (200, 201):
+                continue
+            if status != 400:
                 raise RuntimeError(f"Toevoegen mislukt ({status}): {data}")
+            log(f"::warning::Blok geweigerd ({status}: {data}); nu nummer per nummer.")
+            for uri in chunk:
+                st, d = self._post([uri])
+                if st in (200, 201):
+                    continue
+                if st != 400:
+                    raise RuntimeError(f"Toevoegen mislukt ({st}): {d}")
+                log(f"::warning::Spotify weigert {uri} ({d}); overgeslagen.")
+                skipped.append(uri)
+        return skipped
 
     def set_description(self, text):
         status, data = self.call("PUT", f"/playlists/{PLAYLIST_ID}", data={"description": text})
@@ -139,6 +157,23 @@ class Spotify:
         clean = [t for t in items if not bad.search(t["name"]) and not bad.search(t["album"]["name"])]
         best = (clean or items)[0]
         return best["id"], f'{best["artists"][0]["name"]} - {best["name"]}'
+
+
+SPOTIFY_ID = re.compile(r"^[0-9A-Za-z]{22}$")
+SPOTIFY_ID_IN = re.compile(r"(?:track[:/])([0-9A-Za-z]{22})")
+
+
+def clean_spotify_id(raw):
+    """Geeft een geldige 22-tekens Spotify-id terug, of None.
+    Herstelt ook vormen als 'spotify:track:ID', een open.spotify.com-link
+    (met ?si=...) of spaties rond de id."""
+    if not raw:
+        return None
+    raw = str(raw).strip()
+    if SPOTIFY_ID.match(raw):
+        return raw
+    m = SPOTIFY_ID_IN.search(raw)
+    return m.group(1) if m else None
 
 
 # ------------------------------------------------------------ tijdloze.rocks
@@ -203,7 +238,10 @@ def main():
         s = song_details(positions[p], songs)
         artist = artists.get(s.get("artistId"), "?")
         label = f"{p}: {artist} - {s.get('title')}"
-        sid = s.get("spotifyId")
+        raw_sid = s.get("spotifyId")
+        sid = clean_spotify_id(raw_sid)
+        if raw_sid and not sid:
+            log(f"::warning::Ongeldige spotifyId {raw_sid!r} bij {label}; ik zoek op Spotify.")
         if sid:
             log(f"  {label}  -> {sid}")
         else:
@@ -221,11 +259,10 @@ def main():
     if DRY_RUN:
         log(f"DRY_RUN: zou {len(uris)} nummers toevoegen en M={new_m} zetten.")
         return
-    if uris:
-        sp.add_tracks(uris)
+    refused = sp.add_tracks(uris) if uris else []
     sp.set_description(DESCRIPTION.format(year=YEAR, m=new_m))
-    log(f"Toegevoegd: {len(uris)} nummers (posities {block[0]}..{new_m}); "
-        f"overgeslagen: {len(skipped)}. Nieuwe stand: {new_m}.")
+    log(f"Toegevoegd: {len(uris) - len(refused)} nummers (posities {block[0]}..{new_m}); "
+        f"overgeslagen: {len(skipped) + len(refused)}. Nieuwe stand: {new_m}.")
 
 
 if __name__ == "__main__":
