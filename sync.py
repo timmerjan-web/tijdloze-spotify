@@ -106,14 +106,85 @@ class Spotify:
             raise RuntimeError(f"Playlist lezen mislukt ({status}): {data}")
         return data
 
-    def _post(self, chunk):
+    def _write(self, method, chunk):
         # Spotify hernoemde /tracks naar /items; probeer eerst /items.
+        # retries=1: een schrijfopdracht nooit blind herhalen. Spotify voert
+        # ze soms toch uit terwijl het antwoord een fout of time-out is, en
+        # een herhaling gaf zo dubbels. De volgende run ziet wat er al staat.
         for sub in ("items", "tracks"):
             status, data = self.call(
-                "POST", f"/playlists/{PLAYLIST_ID}/{sub}", data={"uris": chunk})
+                method, f"/playlists/{PLAYLIST_ID}/{sub}", data={"uris": chunk}, retries=1)
             if status in (200, 201) or status not in (404, 405, 410):
                 return status, data
         return status, data
+
+    def _post(self, chunk):
+        return self._write("POST", chunk)
+
+    def all_uris(self):
+        """Alle items van de playlist in volgorde (ook nummers die Spotify
+        in je land verbergt). Een item zonder uri wordt None."""
+        for sub in ("items", "tracks"):
+            path = f"/playlists/{PLAYLIST_ID}/{sub}?limit=100"
+            status, data = self.call("GET", path)
+            if status == 200:
+                break
+            if status not in (404, 405, 410):
+                raise RuntimeError(f"Playlist-items lezen mislukt ({status}): {data}")
+        else:
+            raise RuntimeError(f"Playlist-items lezen mislukt ({status}): {data}")
+        uris = []
+        while True:
+            for it in data.get("items") or []:
+                t = it.get("track") or it.get("item") or {}
+                uris.append(t.get("uri"))
+            nxt = data.get("next")
+            if not nxt:
+                return uris
+            status, data = http("GET", nxt, headers=self.h)
+            if status != 200:
+                raise RuntimeError(f"Playlist-items lezen mislukt ({status}): {data}")
+
+    def remove_duplicates(self):
+        """Haalt latere exemplaren van dubbele nummers weg en houdt de eerste,
+        zodat de volgorde van uitzending blijft. Spotify kan geen enkel
+        exemplaar verwijderen, dus de playlist wordt in volgorde herschreven.
+        Geeft de (opgeschoonde) lijst uris terug."""
+        uris = self.all_uris()
+        seen, target = set(), []
+        for u in uris:
+            if u in seen:
+                continue
+            seen.add(u)
+            target.append(u)
+        dupes = len(uris) - len(target)
+        if not dupes:
+            return uris
+        if None in seen or any(u.startswith("spotify:local:") for u in seen if u):
+            log(f"::warning::{dupes} dubbels gevonden, maar de playlist bevat items "
+                "zonder geldige uri; niet opgeschoond.")
+            return uris
+        log(f"::warning::{dupes} dubbele items gevonden ({len(uris)} -> {len(target)}).")
+        if DRY_RUN:
+            log("DRY_RUN: zou de playlist herschrijven zonder dubbels.")
+            return target
+        # PUT vervangt de hele playlist door de eerste 100; daarna de rest erbij.
+        status, data = self._write("PUT", target[:100])
+        if status not in (200, 201):
+            raise RuntimeError(f"Playlist herschrijven mislukt ({status}): {data}")
+        for i in range(100, len(target), 100):
+            status, data = self._post(target[i:i + 100])
+            if status not in (200, 201):
+                raise RuntimeError(
+                    f"Playlist herschrijven mislukt bij item {i} ({status}): {data}. "
+                    "Controleer de playlist met de hand.")
+        after = self.all_uris()
+        if after != target:
+            raise RuntimeError(
+                f"Na het herschrijven klopt de playlist niet ({len(after)} i.p.v. "
+                f"{len(target)} items). Controleer de playlist met de hand.")
+        log(f"Playlist herschreven zonder dubbels: {len(target)} items.")
+        return target
 
     def add_tracks(self, uris):
         """Voegt toe in volgorde. Weigert Spotify een blok met 400 (bv. een
@@ -221,6 +292,8 @@ def main():
         log("Positie 1 is al toegevoegd; klaar.")
         return
 
+    present = set(sp.remove_duplicates())
+
     positions, songs, artists = tijdloze_list()
     block = []
     pos = n - 1
@@ -253,7 +326,11 @@ def main():
                 log(f"::warning::Niet gevonden op Spotify, overgeslagen: {label}")
                 skipped.append(label)
                 continue
-        uris.append(f"spotify:track:{sid}")
+        uri = f"spotify:track:{sid}"
+        if uri in present or uri in uris:
+            log(f"  {label}  staat al in de playlist; niet opnieuw toegevoegd.")
+            continue
+        uris.append(uri)
 
     new_m = block[-1]
     if DRY_RUN:
