@@ -26,6 +26,7 @@ import urllib.request
 PLAYLIST_ID = os.environ.get("PLAYLIST_ID", "6OVen0jQ6PF9UEBro4XPYU")
 YEAR = int(os.environ.get("YEAR", "2026"))
 DRY_RUN = os.environ.get("DRY_RUN") == "1"
+FULL_CHECK = os.environ.get("FULL_CHECK") == "1"
 TIJDLOZE_API = "https://api.tijdloze.rocks"
 SPOTIFY_API = "https://api.spotify.com/v1"
 DESCRIPTION = (
@@ -37,6 +38,12 @@ MARKER = re.compile(r"laatst toegevoegd:\s*(\d+)")
 
 def log(msg):
     print(msg, flush=True)
+
+
+class RateLimited(Exception):
+    def __init__(self, seconds):
+        super().__init__(f"Spotify-limiet bereikt; opnieuw proberen over {seconds} s")
+        self.seconds = seconds
 
 
 def http(method, url, headers=None, data=None, form=None, retries=4):
@@ -59,6 +66,10 @@ def http(method, url, headers=None, data=None, form=None, retries=4):
             raw = e.read()
             if e.code == 429 or e.code >= 500:
                 wait = int(e.headers.get("Retry-After", 2 ** attempt))
+                if e.code == 429 and wait > 60:
+                    # Lange blokkade: meteen stoppen. Blijven proberen verlengt
+                    # de blokkade alleen maar.
+                    raise RateLimited(wait)
                 log(f"  {e.code} op {url}, opnieuw over {wait}s")
                 time.sleep(min(wait, 60))
                 continue
@@ -144,6 +155,29 @@ class Spotify:
             status, data = http("GET", nxt, headers=self.h)
             if status != 200:
                 raise RuntimeError(f"Playlist-items lezen mislukt ({status}): {data}")
+
+    def recent_uris(self, count=200):
+        """Alleen de laatste `count` items: genoeg om dubbels bij het
+        toevoegen te vermijden, met 2-3 verzoeken in plaats van ~20."""
+        path = f"/playlists/{PLAYLIST_ID}/items?limit=1&fields=total"
+        status, data = self.call("GET", path)
+        if status != 200:
+            raise RuntimeError(f"Playlist-items lezen mislukt ({status}): {data}")
+        total = data.get("total") or 0
+        uris, offset = [], max(0, total - count)
+        while offset < total:
+            status, data = self.call(
+                "GET", f"/playlists/{PLAYLIST_ID}/items?limit=100&offset={offset}")
+            if status != 200:
+                raise RuntimeError(f"Playlist-items lezen mislukt ({status}): {data}")
+            items = data.get("items") or []
+            if not items:
+                break
+            for it in items:
+                t = it.get("track") or it.get("item") or {}
+                uris.append(t.get("uri"))
+            offset += len(items)
+        return uris
 
     def remove_duplicates(self):
         """Haalt latere exemplaren van dubbele nummers weg en houdt de eerste,
@@ -292,7 +326,13 @@ def main():
         log("Positie 1 is al toegevoegd; klaar.")
         return
 
-    present = set(sp.remove_duplicates())
+    # De hele playlist (~1800 items, ~20 verzoeken) lezen en opschonen
+    # gebeurt alleen nog op vraag (FULL_CHECK=1); elke 5 minuten was dat
+    # te veel voor Spotify.
+    if FULL_CHECK:
+        present = set(sp.remove_duplicates())
+    else:
+        present = set(sp.recent_uris())
 
     positions, songs, artists = tijdloze_list()
     block = []
@@ -345,6 +385,9 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+    except RateLimited as e:
+        # Geen rode run: er is niets stuk, Spotify vraagt gewoon te wachten.
+        log(f"::warning::{e} (ca. {e.seconds // 60} min). Deze run doet niets.")
     except Exception as e:
         log(f"::error::{e}")
         sys.exit(1)
