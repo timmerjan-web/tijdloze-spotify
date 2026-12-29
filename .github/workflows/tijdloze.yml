@@ -11,6 +11,10 @@ on:
         description: "Alleen tonen, niets wijzigen"
         type: boolean
         default: false
+      full_check:
+        description: "Hele playlist nakijken en dubbels opruimen (traag, niet elke run)"
+        type: boolean
+        default: false
 
 concurrency:
   group: tijdloze-spotify
@@ -31,4 +35,5 @@ jobs:
           SPOTIFY_CLIENT_SECRET: ${{ secrets.SPOTIFY_CLIENT_SECRET }}
           SPOTIFY_REFRESH_TOKEN: ${{ secrets.SPOTIFY_REFRESH_TOKEN }}
           DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}
+          FULL_CHECK: ${{ inputs.full_check && '1' || '0' }}
         run: python3 sync.py
